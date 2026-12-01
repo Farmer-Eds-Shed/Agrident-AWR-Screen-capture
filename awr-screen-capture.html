@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AWR Screen Capture</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #10191c; color: #eef5f2; font: 16px system-ui, sans-serif; }
+  main { max-width: 760px; margin: auto; padding: 36px 20px; }
+  h1 { margin: 0; font-size: clamp(1.7rem, 5vw, 2.4rem); }
+  p, summary { color: #baccc6; line-height: 1.5; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0 16px; }
+  button, select { font: inherit; border: 1px solid #516966; border-radius: 8px; padding: 9px 14px; color: inherit; background: #20302f; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .48; cursor: default; }
+  #capture { background: #a4e6ba; color: #10261c; font-weight: 700; }
+  figure { margin: 0; border: 1px solid #415653; border-radius: 12px; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+  #status { min-height: 3em; }
+  details { margin-top: 16px; }
+  summary { cursor: pointer; }
+  details label { display: inline-flex; gap: 8px; align-items: center; margin: 12px 12px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AWR Screen Capture</h1>
+  <p>Switch on the wand, plug in its USB data cable, then choose its serial port.</p>
+  <div class="controls">
+    <button id="capture">Connect &amp; capture</button>
+    <button id="save" disabled>Save PNG</button>
+    <button id="change" hidden>Change port</button>
+  </div>
+  <figure><canvas id="screen" width="320" height="240" aria-label="Wand screen preview"></canvas></figure>
+  <p id="status" role="status">Ready to capture.</p>
+  <details>
+    <summary>Serial settings</summary>
+    <label>Baud rate
+      <select id="baud"><option>115200</option><option>57600</option><option>38400</option><option>19200</option><option>9600</option></select>
+    </label>
+    <label>Command ending
+      <select id="ending"><option value="">None</option><option value="cr">CR</option><option value="crlf">CR + LF</option></select>
+    </label>
+  </details>
+</main>
+<script>
+"use strict";
+
+const capture = document.querySelector("#capture");
+const save = document.querySelector("#save");
+const change = document.querySelector("#change");
+const statusLine = document.querySelector("#status");
+const canvas = document.querySelector("#screen");
+const context = canvas.getContext("2d");
+const endMarker = "[XGSCREENOK]";
+let selectedPort;
+let imageName;
+
+function decodeScreen(reply) {
+  const header = /\[([^|\[\]\s]+)\|(\d{1,4})\|(\d{1,4})\|16\]/.exec(reply);
+  if (!header) throw new Error("Missing RGB565 screen header.");
+  const [, model, widthText, heightText] = header;
+  const width = Number(widthText);
+  const height = Number(heightText);
+  if (!width || !height || width * height > 1048576) {
+    throw new Error("Invalid screen dimensions.");
+  }
+
+  const rows = [...reply.slice(header.index + header[0].length).matchAll(/\[(\d+)\|([^\[\]]+)\]/g)];
+  if (rows.length !== height) throw new Error("The wand returned an incomplete screen.");
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (const [y, [, rowNumber, row]] of rows.entries()) {
+    if (Number(rowNumber) !== y) throw new Error("Screen rows arrived out of order.");
+    let x = 0;
+    let color;
+    for (const token of row.split("|")) {
+      let count = 1;
+      if (/^[0-9a-f]{1,4}$/i.test(token)) {
+        color = parseInt(token, 16);
+      } else if (/^\*\d+$/.test(token) && color !== undefined) {
+        count = Number(token.slice(1));
+      } else {
+        throw new Error("Invalid screen pixel data.");
+      }
+      if (x + count > width) throw new Error("Screen row is too wide.");
+      for (let stop = x + count; x < stop; x++) {
+        const offset = (y * width + x) * 4;
+        rgba[offset] = (color >> 11) << 3;
+        rgba[offset + 1] = ((color >> 5) & 63) << 2;
+        rgba[offset + 2] = (color & 31) << 3;
+        rgba[offset + 3] = 255;
+      }
+    }
+    if (x !== width) throw new Error("Screen row is incomplete.");
+  }
+  return { model, width, height, rgba };
+}
+
+async function requestScreen(port, baudRate, ending) {
+  await port.open({ baudRate, bufferSize: 65536 });
+  try {
+    const reader = port.readable.getReader();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      reader.cancel().catch(() => {});
+    }, 20000);
+
+    try {
+      const writer = port.writable.getWriter();
+      try {
+        await writer.write(new TextEncoder().encode("[XGSCREEN]" + ending));
+      } finally {
+        writer.releaseLock();
+      }
+
+      const decoder = new TextDecoder();
+      let reply = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          throw new Error(timedOut
+            ? "No complete screen received within 20 seconds. Check the port and serial settings."
+            : "The serial connection closed during capture.");
+        }
+        reply += decoder.decode(value, { stream: true });
+        const end = reply.indexOf(endMarker);
+        if (end !== -1) return decodeScreen(reply.slice(0, end));
+        if (/\[XGSCREEN(?:ERR(?:OR)?|NOK)(?:\|[^\]]*)?\]/i.test(reply)) {
+          throw new Error("The wand rejected the screen capture command.");
+        }
+        if (reply.length > 2000000) throw new Error("The screen reply is too large.");
+      }
+    } finally {
+      clearTimeout(timeout);
+      reader.releaseLock();
+    }
+  } finally {
+    await port.close().catch(() => {});
+  }
+}
+
+capture.addEventListener("click", async () => {
+  capture.disabled = true;
+  change.disabled = true;
+  try {
+    selectedPort ??= await navigator.serial.requestPort();
+    statusLine.textContent = "Capturing the current screen…";
+    const baudRate = Number(document.querySelector("#baud").value);
+    const ending = { cr: "\r", crlf: "\r\n" }[document.querySelector("#ending").value] ?? "";
+    const { model, width, height, rgba } = await requestScreen(selectedPort, baudRate, ending);
+    canvas.width = width;
+    canvas.height = height;
+    context.putImageData(new ImageData(rgba, width, height), 0, 0);
+    imageName = model.replace(/[^\w-]/g, "_") + "-" +
+      new Date().toISOString().slice(0, 19).replace(/:/g, "-") + "Z.png";
+    save.disabled = false;
+    statusLine.textContent = model + " screen captured · " + width + " × " + height;
+  } catch (error) {
+    statusLine.textContent = error.name === "NotFoundError"
+      ? "No serial port selected."
+      : "Capture failed. " + error.message;
+  } finally {
+    change.hidden = !selectedPort;
+    change.disabled = false;
+    capture.textContent = selectedPort ? "Capture screen" : "Connect & capture";
+    capture.disabled = false;
+  }
+});
+
+change.addEventListener("click", () => {
+  selectedPort = undefined;
+  change.hidden = true;
+  capture.textContent = "Connect & capture";
+  statusLine.textContent = "Choose a port on the next capture.";
+});
+
+save.addEventListener("click", () => {
+  const link = document.createElement("a");
+  link.download = imageName;
+  link.href = canvas.toDataURL("image/png");
+  link.click();
+});
+
+if (!navigator.serial) {
+  capture.disabled = true;
+  statusLine.textContent = "Web Serial is unavailable here. Open this file directly in desktop Chrome or Edge.";
+}
+</script>
+</body>
+</html>
